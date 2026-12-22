@@ -1,0 +1,106 @@
+name: Build VoxGram v17 APK
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main, master]
+
+jobs:
+  build-android:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Prepare project directory
+        run: |
+          if [ -f "package.json" ] && [ -f "www/index.html" ]; then
+            SRC_DIR="."
+            echo "Found unpacked project in repository root"
+          else
+            ZIP_FILE=""
+            for cand in voxgram-github-project-v17-fixed.zip voxgram-github-project-v17.zip; do
+              if [ -f "$cand" ]; then
+                ZIP_FILE="$cand"
+                break
+              fi
+            done
+            if [ -z "$ZIP_FILE" ]; then
+              ZIP_FILE=$(ls -1 voxgram-github-project-v*.zip 2>/dev/null | sort -V | tail -n 1 || true)
+            fi
+            if [ -z "$ZIP_FILE" ]; then
+              echo "ERROR: Neither package.json nor voxgram-github-project-v*.zip found in repo root!"
+              ls -la
+              exit 1
+            fi
+            command -v unzip >/dev/null || (sudo apt-get update && sudo apt-get install -y unzip)
+            rm -rf build_src && mkdir -p build_src
+            unzip -qo "$ZIP_FILE" -d build_src
+            SRC_DIR="build_src"
+            echo "Unpacked $ZIP_FILE into build_src"
+          fi
+          test -f "$SRC_DIR/package.json"
+          test -f "$SRC_DIR/capacitor.config.json"
+          test -f "$SRC_DIR/www/index.html"
+          test -f "$SRC_DIR/www/mqtt-lite.js"
+          test -f "$SRC_DIR/www/qr.js"
+          test -f "$SRC_DIR/www/calls.js"
+          echo "SRC_DIR=$SRC_DIR" >> "$GITHUB_ENV"
+          ls -la "$SRC_DIR"
+
+      - name: Setup Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Setup Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Install dependencies & add Android platform
+        run: |
+          cd "$SRC_DIR"
+          npm install --no-audit --no-fund
+          rm -rf android
+          npx cap add android
+
+      - name: Restore optional secret keystore
+        env:
+          KEYSTORE_B64: ${{ secrets.VOXGRAM_KEYSTORE_B64 }}
+        run: |
+          cd "$SRC_DIR"
+          if [ -n "$KEYSTORE_B64" ]; then
+            echo "$KEYSTORE_B64" | base64 -d > android-overrides/voxgram-debug.keystore
+            echo "Loaded custom keystore from GitHub Secret"
+          elif [ -f "android-overrides/voxgram-debug.keystore" ]; then
+            echo "Using persistent android-overrides/voxgram-debug.keystore"
+          fi
+
+      - name: Patch Android project
+        run: |
+          cd "$SRC_DIR"
+          python3 scripts/patch-android.py
+
+      - name: Sync Capacitor Android
+        run: |
+          cd "$SRC_DIR"
+          npx cap sync android
+
+      - name: Build Debug APK
+        run: |
+          cd "$SRC_DIR/android"
+          chmod +x gradlew
+          ./gradlew assembleDebug --no-daemon --stacktrace
+
+      - name: Report APK size
+        run: ls -lh "$SRC_DIR/android/app/build/outputs/apk/debug/app-debug.apk"
+
+      - name: Upload APK Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: VoxGram-v17-debug-apk
+          path: ${{ env.SRC_DIR }}/android/app/build/outputs/apk/debug/app-debug.apk
+          retention-days: 30
